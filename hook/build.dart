@@ -69,7 +69,7 @@ void main(List<String> args) async {
 
     // Platform-specific toolchain setup
     if (targetOS == OS.android) {
-      _configureAndroid(env, buildTags, targetArch);
+      _configureAndroid(env, buildTags, input.config.code, targetArch);
     } else if (isIOS) {
       await _configureIOS(env, input.config.code.iOS, targetArch);
     } else if (targetOS == OS.macOS) {
@@ -352,6 +352,7 @@ String _toGOARCH(Architecture? arch) => switch (arch) {
 void _configureAndroid(
   Map<String, String> env,
   List<String> buildTags,
+  CodeConfig codeConfig,
   Architecture? arch,
 ) {
   // Omit raw disco on Android to avoid socket permission issues.
@@ -361,23 +362,12 @@ void _configureAndroid(
   // /proc route reads on modern Android.
   buildTags.add('ts_omit_portmapper');
 
-  final ndkHome = _findAndroidNDK();
-  if (ndkHome == null) {
-    throw Exception(
-      'Android NDK not found. Set ANDROID_NDK_HOME or ANDROID_HOME.\n'
-      'Install via: sdkmanager --install "ndk;<version>"',
-    );
+  int apiLevel = 24;
+  try {
+    apiLevel = codeConfig.android.targetNdkApi;
+  } on StateError {
+    // Fall back to API 24 when android config is omitted.
   }
-
-  // Determine host OS for toolchain path
-  final hostOS = Platform.isWindows
-      ? 'windows-x86_64'
-      : Platform.isMacOS
-      ? 'darwin-x86_64'
-      : 'linux-x86_64';
-  final toolchain = p.join(ndkHome, 'toolchains', 'llvm', 'prebuilt', hostOS);
-
-  const apiLevel = 24;
 
   // Map Dart architecture to NDK clang target triple
   final ccTarget = switch (arch) {
@@ -388,13 +378,60 @@ void _configureAndroid(
     _ => throw UnsupportedError('Unsupported Android arch: $arch'),
   };
 
-  env['CC'] = p.join(toolchain, 'bin', '$ccTarget$apiLevel-clang');
-  env['CXX'] = p.join(toolchain, 'bin', '$ccTarget$apiLevel-clang++');
+  // Prefer the NDK toolchain resolved by Flutter/Gradle in CodeConfig (e.g.
+  // from android/local.properties), falling back to environment discovery.
+  String? toolchainBin;
+  final compilerUri = codeConfig.cCompiler?.compiler;
+  if (compilerUri != null) {
+    final candidateBin = p.dirname(compilerUri.toFilePath());
+    final wrapper = p.join(candidateBin, '$ccTarget$apiLevel-clang');
+    if (File(wrapper).existsSync() ||
+        (Platform.isWindows && File('$wrapper.cmd').existsSync())) {
+      toolchainBin = candidateBin;
+    }
+  }
+
+  if (toolchainBin == null) {
+    final ndkHome = _findAndroidNDK();
+    if (ndkHome == null) {
+      throw Exception(
+        'Android NDK not found. Set ANDROID_NDK_HOME or ANDROID_HOME.\n'
+        'Install via: sdkmanager --install "ndk;<version>"',
+      );
+    }
+
+    // Determine host OS for toolchain path
+    final hostOS = Platform.isWindows
+        ? 'windows-x86_64'
+        : Platform.isMacOS
+        ? 'darwin-x86_64'
+        : 'linux-x86_64';
+    toolchainBin = p.join(
+      ndkHome,
+      'toolchains',
+      'llvm',
+      'prebuilt',
+      hostOS,
+      'bin',
+    );
+  }
+
+  final suffix =
+      Platform.isWindows &&
+          File(
+            p.join(toolchainBin, '$ccTarget$apiLevel-clang.cmd'),
+          ).existsSync()
+      ? '.cmd'
+      : '';
+  env['CC'] = p.join(toolchainBin, '$ccTarget$apiLevel-clang$suffix');
+  env['CXX'] = p.join(toolchainBin, '$ccTarget$apiLevel-clang++$suffix');
 }
 
 String? _findAndroidNDK() {
-  final ndkHome = Platform.environment['ANDROID_NDK_HOME'];
-  if (ndkHome != null && Directory(ndkHome).existsSync()) return ndkHome;
+  for (final envVar in ['ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT']) {
+    final ndkHome = Platform.environment[envVar];
+    if (ndkHome != null && Directory(ndkHome).existsSync()) return ndkHome;
+  }
 
   // Check ANDROID_HOME, ANDROID_SDK_ROOT, and common default locations.
   final candidates = [
@@ -402,6 +439,8 @@ String? _findAndroidNDK() {
     Platform.environment['ANDROID_SDK_ROOT'],
     if (Platform.isMacOS) '${Platform.environment['HOME']}/Library/Android/sdk',
     if (Platform.isLinux) '${Platform.environment['HOME']}/Android/Sdk',
+    if (Platform.isLinux || Platform.isMacOS)
+      '${Platform.environment['HOME']}/android-sdk',
     if (Platform.isWindows)
       '${Platform.environment['LOCALAPPDATA']}\\Android\\Sdk',
   ];
